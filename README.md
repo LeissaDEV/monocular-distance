@@ -15,7 +15,7 @@ A single camera cannot see depth on its own, so you need two things: the object'
 | Mode | What it does | Accuracy |
 |------|--------------|----------|
 | `calibrate` | Computes the camera's focal length (px) from an object at a known distance | – |
-| `select` | You draw a box around any object with the mouse; a CSRT tracker follows it and the distance is computed from its width or height | Good, after calibration |
+| `select` | You draw a box around any object with the mouse; a neural-network tracker (OpenCV's VitTrack) follows it and the distance is computed from its width or height | Good, after calibration |
 | `aruco` | Detects printed ArUco markers and gets the distance from their 3D pose (`solvePnP`), the same idea as AprilTags in FRC | Best |
 | `make-marker` | Generates a printable ArUco marker PNG | – |
 | `yolo` | Detects objects automatically with YOLO and estimates distance from typical sizes per class (optional) | Rough estimate |
@@ -32,7 +32,7 @@ pip install -r requirements.txt
 pip install ultralytics
 ```
 
-`opencv-contrib-python` is required (not plain `opencv-python`), because the CSRT tracker and ArUco live in the contrib modules. If both are installed, uninstall `opencv-python` first.
+`opencv-contrib-python` is required (not plain `opencv-python`), because the trackers and ArUco live in the contrib modules. Version 4.9 or newer is needed for VitTrack; the first `select` run downloads its small model file (0.7 MB, checksum-verified) next to the script. Without internet it falls back to CSRT. If both are installed, uninstall `opencv-python` first.
 
 ### macOS camera permission
 
@@ -54,6 +54,7 @@ Options:
 - `--samples N` number of selections (default 3)
 - `--dim height` measure height instead of width (better for tall objects like bottles)
 - `--no-snap` don't auto-fit the box to the object's color edges
+- `--tracker csrt` use the classic CSRT tracker instead of VitTrack
 
 Without calibration, the script still runs but guesses the focal length from a ~70° field of view, and shows a "not calibrated" warning.
 
