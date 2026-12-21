@@ -6,3 +6,4 @@ marker_*.png
 *.csv
 *.pt
 .DS_Store
+vittrack.onnx

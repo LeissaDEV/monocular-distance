@@ -348,7 +348,55 @@ def cmd_calibrate(args):
 
 
 # ---------------------------------------------------------------- select mode
+# VitTrack: a small neural-network tracker built into OpenCV (>= 4.9). On real webcam
+# footage (a white AirPods case held in hand in front of a white wall) CSRT slid onto
+# the wall, VitTrack stayed on the case the whole time, at ~2-3 ms per frame.
+VIT_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vittrack.onnx")
+VIT_URL = ("https://raw.githubusercontent.com/opencv/opencv_extra/4.x/"
+           "testdata/dnn/onnx/models/vitTracker.onnx")
+VIT_SHA256 = "4cbc4639c6967746a0523c22fcd284833cb0d0011ba1d811e00dfe9327ad2b02"
+VIT_MIN_SCORE = 0.2  # below this VitTrack is not looking at the object any more
+TRACKER_KIND = "vit"  # set from --tracker
+
+
+def ensure_vit_model():
+    """Downloads the VitTrack model (~0.7 MB) next to the script on first use."""
+    import hashlib
+    if os.path.exists(VIT_MODEL):
+        return True
+    print(f"[..] Downloading the VitTrack model (0.7 MB) to {VIT_MODEL} ...")
+    try:
+        import urllib.request
+        data = urllib.request.urlopen(VIT_URL, timeout=30).read()
+    except Exception as e:  # no internet, proxy, ...
+        print(f"[warn] Could not download the model ({e}). Falling back to CSRT. "
+              f"You can download it yourself from {VIT_URL} and save it as {VIT_MODEL}.")
+        return False
+    if hashlib.sha256(data).hexdigest() != VIT_SHA256:
+        print("[warn] Downloaded model has the wrong checksum, not using it. Falling back to CSRT.")
+        return False
+    with open(VIT_MODEL, "wb") as f:
+        f.write(data)
+    return True
+
+
 def make_tracker(quiet=False):
+    """Returns (tracker, kind). kind is 'vit' or 'csrt'."""
+    global TRACKER_KIND
+    if TRACKER_KIND == "vit":
+        if hasattr(cv2, "TrackerVit_create") and ensure_vit_model():
+            try:
+                p = cv2.TrackerVit_Params()
+                p.net = VIT_MODEL
+                t = cv2.TrackerVit_create(p)
+                if not quiet:
+                    print("[ok] Tracker: VitTrack (neural network)")
+                return t, "vit"
+            except cv2.error as e:
+                print(f"[warn] Could not start VitTrack: {e}")
+        elif not hasattr(cv2, "TrackerVit_create"):
+            print("[warn] This OpenCV has no VitTrack (needs >= 4.9). Falling back to CSRT.")
+        TRACKER_KIND = "csrt"  # don't retry the download every time
     for name in ("TrackerCSRT_create", "TrackerKCF_create"):
         for mod in (cv2, getattr(cv2, "legacy", None)):
             if mod is not None and hasattr(mod, name):
@@ -356,7 +404,7 @@ def make_tracker(quiet=False):
                     t = getattr(mod, name)()
                     if not quiet:
                         print(f"[ok] Tracker: {name}")
-                    return t
+                    return t, "csrt"
                 except cv2.error as e:
                     print(f"[warn] Could not create {name}: {e}")
     sys.exit("[error] No tracker available. Install `pip install opencv-contrib-python`.")
@@ -668,18 +716,23 @@ def draw_panel(img, lines):
 
 
 class ScaledTracker:
-    """Thin wrapper so the tracker can be swapped/re-created in one place.
+    """Thin wrapper around VitTrack / CSRT so it can be swapped/re-created in one place.
 
     (Tracking on a downscaled frame was tried for speed, but it made CSRT drift
     onto a hand holding the object, so tracking stays at full resolution.)
     """
 
     def __init__(self, frame, box):
-        self.t = make_tracker(quiet=True)
+        self.t, self.kind = make_tracker(quiet=True)
         self.t.init(frame, tuple(int(round(v)) for v in box))
+        self.score = 1.0
 
     def update(self, frame):
         ok, b = self.t.update(frame)
+        if self.kind == "vit":
+            # VitTrack always returns a box; its confidence says whether it is the object
+            self.score = float(self.t.getTrackingScore())
+            ok = ok and self.score >= VIT_MIN_SCORE
         return ok, tuple(int(round(v)) for v in b)
 
 
@@ -722,7 +775,7 @@ def cmd_select(args):
                     if snapped:
                         print(f"[ok] Box snapped to the object's edge: {roi} -> {roi2}")
                         roi = roi2
-                make_tracker()  # prints which tracker is used / exits if none
+                make_tracker()  # prints which tracker is used / falls back / exits if none
                 try:
                     tracker = ScaledTracker(frame, roi)
                 except cv2.error as e:
@@ -752,7 +805,18 @@ def cmd_select(args):
 
             found = False
             nbox = None
-            if not lost:
+            vit = tracker.kind == "vit"
+            if vit:
+                # VitTrack keeps searching on its own after a loss and its confidence score
+                # is reliable; the extra guards below were made for CSRT and only hurt it
+                # (on real footage they made it re-lock onto a face).
+                found, nbox = tracker.update(frame)
+                if found and lost:
+                    print(f"[ok] Object found again after {lost} frame(s)")
+                    smooth.reset()
+                    vel = np.zeros(2)
+                    lost = 0
+            elif not lost:
                 found, nbox = tracker.update(frame)
                 if found:
                     # A tracker that suddenly lands far from where the object was heading
@@ -769,7 +833,11 @@ def cmd_select(args):
                     else:
                         bad_looks = 0
 
-            if not found:
+            if not found and vit:
+                lost += 1
+                if lost == 1:
+                    print("[warn] Object lost, searching... (r = reselect manually)")
+            elif not found:
                 lost += 1
                 if lost == 1:
                     print("[warn] Object lost, searching... (r = reselect manually)")
@@ -842,7 +910,7 @@ def cmd_select(args):
                     stable += 1
                     # Fix the tracker's scale (CSRT adapts scale slowly), but only after the
                     # color measurement has been consistent for a while.
-                    if stable >= 5 and frames_since_reinit > 10 and \
+                    if not vit and stable >= 5 and frames_since_reinit > 10 and \
                             abs(ref[dim_i] - box[dim_i]) / max(box[dim_i], 1) > 0.15:
                         try:
                             tracker = ScaledTracker(frame, ref)
@@ -1065,6 +1133,8 @@ def main():
     s.add_argument("--dim", choices=["width", "height"], default="width",
                    help="measure width or height")
     s.add_argument("--no-snap", action="store_true", help="don't auto-fit the box to the object's edges")
+    s.add_argument("--tracker", choices=["vit", "csrt"], default="vit",
+                   help="vit = neural-network tracker (default, much more robust), csrt = classic")
     s.add_argument("--log", help="append measurements to this CSV file (e.g. measurements.csv)")
     s.set_defaults(func=cmd_select)
 
@@ -1084,6 +1154,8 @@ def main():
     y.set_defaults(func=cmd_yolo)
 
     args = p.parse_args()
+    global TRACKER_KIND
+    TRACKER_KIND = getattr(args, "tracker", "vit")
     if getattr(args, "samples", 1) < 1:
         p.error("--samples must be at least 1")
     try:
