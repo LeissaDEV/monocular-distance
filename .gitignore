@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+calibration.json
+marker_*.png
+*.csv
+*.pt
+.DS_Store
