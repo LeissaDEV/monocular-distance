@@ -15,7 +15,7 @@ A single camera cannot see depth on its own, so you need two things: the object'
 | Mode | What it does | Accuracy |
 |------|--------------|----------|
 | `calibrate` | Computes the camera's focal length (px) from an object at a known distance | – |
-| `select` | You draw a box around any object with the mouse; a CSRT tracker follows it and the distance is computed from its width or height | Good, after calibration |
+| `select` | You draw a box around any object with the mouse; a neural-network tracker (OpenCV's VitTrack) follows it and the distance is computed from its width or height | Good, after calibration |
 | `aruco` | Detects printed ArUco markers and gets the distance from their 3D pose (`solvePnP`), the same idea as AprilTags in FRC | Best |
 | `make-marker` | Generates a printable ArUco marker PNG | – |
 | `yolo` | Detects objects automatically with YOLO and estimates distance from typical sizes per class (optional) | Rough estimate |
@@ -32,7 +32,7 @@ pip install -r requirements.txt
 pip install ultralytics
 ```
 
-`opencv-contrib-python` is required (not plain `opencv-python`), because the CSRT tracker and ArUco live in the contrib modules. If both are installed, uninstall `opencv-python` first.
+`opencv-contrib-python` is required (not plain `opencv-python`), because the trackers and ArUco live in the contrib modules. Version 4.9 or newer is needed for VitTrack; the first `select` run downloads its small model file (0.7 MB, checksum-verified) next to the script. Without internet it falls back to CSRT. If both are installed, uninstall `opencv-python` first.
 
 ### macOS camera permission
 
@@ -54,6 +54,7 @@ Options:
 - `--samples N` number of selections (default 3)
 - `--dim height` measure height instead of width (better for tall objects like bottles)
 - `--no-snap` don't auto-fit the box to the object's color edges
+- `--tracker csrt` use the classic CSRT tracker instead of VitTrack
 
 Without calibration, the script still runs but guesses the focal length from a ~70° field of view, and shows a "not calibrated" warning.
 
@@ -90,7 +91,7 @@ Distance is estimated from average real sizes in `KNOWN_SIZES_CM` (person, bottl
 ### Common options and keys
 
 - `--camera N` camera index (default 0). Try `1` if you have an external camera or the default one is busy.
-- `q` / `ESC` quit, `r` reselect the object (in `select` mode).
+- `q` / `ESC` quit, `r` reselect the object, `m` show the color mask: white is what the program thinks is your object (in `select` mode). If the mask also lights up the background or your hand, the box will drift: pick an object with a more distinct color or use `--no-snap`.
 - Units: whatever unit you give (cm) is the unit you get back.
 
 ## Tips for accuracy
@@ -99,6 +100,22 @@ Distance is estimated from average real sizes in `KNOWN_SIZES_CM` (person, bottl
 - Draw boxes tight to the object's edges: a few pixels of error at 50 cm can mean ~5% distance error.
 - Objects with a color that stands out from the background work best in `select` mode (the color refinement turns on automatically).
 - For real precision, use `aruco` mode.
+- Two objects of the *same* color touching each other will still merge for a few frames; keep them apart while measuring.
+- While the object moves fast, motion blur makes it look wider (closer). The display then shows `(moving)` and holds the last distance; measuring resumes once it is still again. Hold it still to read a distance.
+- Turning or tilting the object is fine: the program learns its new look as it turns. If you move it extremely fast (more than about one object width per frame), it may lose it for a moment and pick it up again by its color.
+
+## Reporting a tracking problem
+
+Record what the camera sees while it goes wrong, then the exact same footage can be replayed and debugged:
+
+```bash
+python monocular_distance.py select --width 7 --record problem.mp4   # reproduce the problem, then q
+python monocular_distance.py select --width 7 --video problem.mp4    # replay it later, no camera needed
+```
+
+## Testing without a camera
+
+`python tests/sim_hard_scenes.py` runs `select` mode on simulated scenes (similar-colored background, a hand holding the object, a same-colored object passing by, lighting drift, moving it around past look-alike objects, turning it, tilting it, fast swings with motion blur) and prints the distance error and how many frames locked onto the wrong target.
 
 ## Troubleshooting
 
@@ -108,3 +125,4 @@ Distance is estimated from average real sizes in `KNOWN_SIZES_CM` (person, bottl
 | "Camera could not be opened" / no frames | Close Zoom, FaceTime or browser tabs using the camera, or try `--camera 1` |
 | "Tracker not found" | `pip uninstall opencv-python` then `pip install opencv-contrib-python` |
 | Distance is consistently off | Recalibrate, and make sure `--width` matches the dimension you measure |
+| Box grows onto your hand / the desk, or jumps to another object | Press `m` to see the color mask. If the background lights up too, the object's color isn't distinct enough: use a more colorful object, or `--no-snap`. When the box is lost the program now waits for a verified match instead of following the wrong target; press `r` to reselect if it doesn't come back |

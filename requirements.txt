@@ -1,4 +1,4 @@
-opencv-contrib-python>=4.8
+opencv-contrib-python>=4.9
 numpy
 # optional, for yolo mode:
 # ultralytics
