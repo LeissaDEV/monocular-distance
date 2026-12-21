@@ -20,7 +20,51 @@ def make_scene(kind, k, rng, bg):
             cx = -400  # out of the frame
         cv2.circle(f, (1080, 380), 70, (35, 125, 215), -1)             # similar color, other shape
         cv2.rectangle(f, (180, 300), (250, 450), OBJ, -1)               # same color, no label
+    if kind == "fast":  # quick swings (up to ~110 px/frame) with motion blur, past look-alikes
+        ph = k / 6.0
+        cx = 640 + int(430 * np.cos(ph)); vx = -430 * np.sin(ph) / 6.0
+        # look-alikes in view but off the swing path (overlap is covered by "twin")
+        cv2.circle(f, (1180, 110), 60, (35, 125, 215), -1)
+        cv2.rectangle(f, (60, 560), (130, 710), OBJ, -1)
+        x0, y0 = cx - w // 2, cy - h // 2
+        canvas = f.copy()
+        cv2.rectangle(canvas, (x0, y0), (x0 + w - 1, y0 + h - 1), OBJ, -1)
+        cv2.rectangle(canvas, (x0 + 3, cy - h // 6), (x0 + w - 4, cy + h // 8), (235, 235, 235), -1)
+        L = max(1, int(abs(vx) * 0.5))  # exposure ~half a frame
+        if L > 1:
+            canvas = cv2.filter2D(canvas, -1, np.ones((1, L), np.float32) / L)
+        f = cv2.add(canvas, rng.integers(0, 14, f.shape, dtype=np.uint8))
+        return f, (x0 - L // 2, y0, w + L, h)
+    if kind in ("spin", "tilt"):  # turned around by hand, past look-alike objects
+        cx = 640 + int(250 * np.sin(k / 15))
+        cv2.circle(f, (1080, 380), 70, (35, 125, 215), -1)             # similar color, other shape
+        cv2.rectangle(f, (150, 300), (220, 450), OBJ, -1)               # same color, no label
     x0, y0 = cx - w // 2, cy - h // 2
+    if kind == "spin":  # bottle turning around its own axis: logo/label come and go
+        obj = np.zeros((h, w, 3), np.uint8); obj[:] = OBJ
+        shade = (0.75 + 0.25 * np.cos(np.linspace(-np.pi / 2, np.pi / 2, w)))[None, :, None]
+        ang = k * 2 * np.pi / 70  # ~2 turns
+        xs = np.arcsin(np.clip(np.linspace(-1, 1, w), -1, 1))  # surface angle of each column
+        surf = (xs + ang) % (2 * np.pi)
+        lab = (surf < 2.0)                                     # white label, 115 degrees wide
+        logo = (surf > 3.3) & (surf < 4.6)                     # blue logo on the other side
+        obj[h // 3:h // 2, lab] = (235, 235, 235)
+        obj[int(h * .55):int(h * .7), logo] = (200, 80, 30)
+        obj = (obj * shade).astype(np.uint8)
+        f[y0:y0 + h, x0:x0 + w] = obj
+        f = cv2.add(f, rng.integers(0, 14, f.shape, dtype=np.uint8))
+        return f, (x0, y0, w, h)
+    if kind == "tilt":  # tilted left/right in the image plane
+        canvas = np.zeros((720, 1280, 3), np.uint8); m = np.zeros((720, 1280), np.uint8)
+        cv2.rectangle(canvas, (x0, y0), (x0 + w - 1, y0 + h - 1), OBJ, -1)
+        cv2.rectangle(canvas, (x0 + 3, cy - h // 6), (x0 + w - 4, cy + h // 8), (235, 235, 235), -1)
+        cv2.rectangle(m, (x0, y0), (x0 + w - 1, y0 + h - 1), 255, -1)
+        R = cv2.getRotationMatrix2D((cx, cy), 45 * np.sin(k / 12), 1.0)
+        canvas = cv2.warpAffine(canvas, R, (1280, 720)); m = cv2.warpAffine(m, R, (1280, 720))
+        f[m > 127] = canvas[m > 127]
+        bx, by, bw, bh = cv2.boundingRect(m)
+        f = cv2.add(f, rng.integers(0, 14, f.shape, dtype=np.uint8))
+        return f, (bx, by, bw, bh)
     if kind == "similar_bg":   # wooden desk-like region touching the object's right side
         cv2.rectangle(f, (x0 + w, 0), (1280, 720), (45, 105, 175), -1)
     if kind == "twin" and 50 < k < 110:  # same-colored second object passing close by
@@ -75,15 +119,21 @@ def run(kind):
     rows = list(csv.DictReader(open(logp)))
     t_cx = {k: make_scene(kind, k, rng, bg)[1] for k in range(N)}
     wrong = 0
-    if "box_x" in rows[0]:
-        for r in rows:
+    if "box_w" in rows[0]:
+        for r in rows:  # box center must lie inside the real object's box
             k = int(float(r["time"])); x0, y0, w, h = t_cx[min(k, N - 1)]
-            if x0 < -100 or abs(int(r["box_x"]) - x0) > 0.5 * w or abs(int(r["box_y"]) - y0) > 0.5 * h:
+            bcx = int(r["box_x"]) + int(r["box_w"]) / 2; bcy = int(r["box_y"]) + int(r["box_h"]) / 2
+            if not (x0 <= bcx <= x0 + w and y0 <= bcy <= y0 + h):
                 wrong += 1
-    errs = [abs(float(r["raw_cm"]) - truth(int(float(r["time"])))) / truth(int(float(r["time"]))) for r in rows]
-    serrs = [abs(float(r["distance_cm"]) - truth(int(float(r["time"])))) / truth(int(float(r["time"]))) for r in rows]
+    if kind == "tilt":  # tilted object: width is not the real width, only check the target
+        print(f"{kind:11s} tracked {len(rows):3d}/{N}  (distance n/a for tilted objects)  wrong-target frames {wrong}")
+        return
+    moving = sum(1 for r in rows if not r["raw_cm"])
+    meas = [r for r in rows if r["raw_cm"]]  # frames where a distance was measured (not moving fast)
+    errs = [abs(float(r["raw_cm"]) - truth(int(float(r["time"])))) / truth(int(float(r["time"]))) for r in meas]
+    serrs = [abs(float(r["distance_cm"]) - truth(int(float(r["time"])))) / truth(int(float(r["time"]))) for r in meas]
     e = np.array(errs) * 100; se = np.array(serrs) * 100
-    print(f"{kind:11s} measured {len(rows):3d}/{N}  raw mean {e.mean():5.1f}%  >10%: {(e>10).mean()*100:4.0f}% of frames  smoothed mean {se.mean():5.1f}%  max {se.max():5.1f}%  wrong-target frames {wrong}")
+    print(f"{kind:11s} tracked {len(rows):3d}/{N} (moving {moving:3d})  raw mean {e.mean():5.1f}%  >10%: {(e>10).mean()*100:4.0f}% of frames  smoothed mean {se.mean():5.1f}%  max {se.max():5.1f}%  wrong-target frames {wrong}")
 
-for kind in ["plain", "similar_bg", "hand", "twin", "light", "wander"]:
+for kind in ["plain", "similar_bg", "hand", "twin", "light", "wander", "spin", "tilt", "fast"]:
     run(kind)
