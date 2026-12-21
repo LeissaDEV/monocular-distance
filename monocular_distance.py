@@ -185,9 +185,59 @@ def open_camera(index, warmup_sec=3.0):
     return cap
 
 
+class RecordingCapture:
+    """Wraps a capture and saves every raw frame to a video file (--record).
+
+    A recording of a failure can be replayed exactly with --video, which is the
+    only reliable way to debug tracking problems seen on a real camera.
+    """
+
+    def __init__(self, cap, path, fps=30.0):
+        self.cap, self.path, self.fps, self.writer = cap, path, fps, None
+
+    def read(self):
+        ok, frame = self.cap.read()
+        if ok and frame is not None:
+            if self.writer is None:
+                h, w = frame.shape[:2]
+                self.writer = cv2.VideoWriter(self.path, cv2.VideoWriter_fourcc(*"mp4v"),
+                                              self.fps, (w, h))
+                if not self.writer.isOpened():
+                    sys.exit(f"[error] Could not write {self.path}")
+                print(f"[ok] Recording the camera to {self.path}")
+            self.writer.write(frame)
+        return ok, frame
+
+    def release(self):
+        if self.writer is not None:
+            self.writer.release()
+            print(f"[ok] Recording saved: {self.path}")
+        self.cap.release()
+
+    def __getattr__(self, name):
+        return getattr(self.cap, name)
+
+
+def open_source(args):
+    """Camera (default), or a video file with --video; optionally recorded with --record."""
+    if getattr(args, "video", None):
+        cap = cv2.VideoCapture(args.video)
+        if not cap.isOpened():
+            sys.exit(f"[error] Could not open video {args.video}")
+        print(f"[ok] Playing {args.video} instead of the camera")
+    else:
+        cap = open_camera(args.camera)
+    if getattr(args, "record", None):
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        cap = RecordingCapture(cap, args.record, fps if 1 < fps < 121 else 30.0)
+    return cap
+
+
 def read_frame(cap):
     ok, frame = cap.read()
     if not ok or frame is None:
+        if cap.get(cv2.CAP_PROP_FRAME_COUNT) > 0:  # a video file, not a camera
+            sys.exit("[info] End of the video.")
         sys.exit("[error] Could not read a frame from the camera (was it disconnected?).")
     return frame
 
@@ -262,7 +312,7 @@ def cmd_calibrate(args):
     A hand-drawn box is off by a few pixels; taking several samples and the
     median greatly reduces calibration error.
     """
-    cap = open_camera(args.camera)
+    cap = open_source(args)
     dim_i = 2 if args.dim == "width" else 3
     focals = []
     frame_w = frame_h = None
@@ -638,7 +688,7 @@ def box_center(b):
 
 
 def cmd_select(args):
-    cap = open_camera(args.camera)
+    cap = open_source(args)
     calib = load_calib()
     if calib is None:
         print(f"[warn] {CALIB_FILE} not found. Distance will be a rough guess. "
@@ -909,7 +959,7 @@ def marker_distances(frame, detector, marker_size, focal):
 
 
 def cmd_aruco(args):
-    cap = open_camera(args.camera)
+    cap = open_source(args)
     calib = load_calib()
     det = aruco_detector(args.dict)
     smoothers = {}
@@ -951,7 +1001,7 @@ def cmd_yolo(args):
     except ImportError:
         sys.exit("[error] Install `pip install ultralytics`.")
     model = YOLO(args.model)
-    cap = open_camera(args.camera)
+    cap = open_source(args)
     calib = load_calib()
     try:
         while True:
@@ -995,6 +1045,8 @@ def main():
 
     cam = argparse.ArgumentParser(add_help=False)
     cam.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    cam.add_argument("--video", help="read this video file instead of the camera (e.g. a --record file)")
+    cam.add_argument("--record", help="save the raw camera video to this file (e.g. test.mp4)")
     p = argparse.ArgumentParser(description="Distance to an object with a single camera")
     sub = p.add_subparsers(dest="cmd", required=True)
 

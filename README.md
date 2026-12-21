@@ -103,6 +103,15 @@ Distance is estimated from average real sizes in `KNOWN_SIZES_CM` (person, bottl
 - While the object moves fast, motion blur makes it look wider (closer). The display then shows `(moving)` and holds the last distance; measuring resumes once it is still again. Hold it still to read a distance.
 - Turning or tilting the object is fine: the program learns its new look as it turns. If you move it extremely fast (more than about one object width per frame), it may lose it for a moment and pick it up again by its color.
 
+## Reporting a tracking problem
+
+Record what the camera sees while it goes wrong, then the exact same footage can be replayed and debugged:
+
+```bash
+python monocular_distance.py select --width 7 --record problem.mp4   # reproduce the problem, then q
+python monocular_distance.py select --width 7 --video problem.mp4    # replay it later, no camera needed
+```
+
 ## Testing without a camera
 
 `python tests/sim_hard_scenes.py` runs `select` mode on simulated scenes (similar-colored background, a hand holding the object, a same-colored object passing by, lighting drift, moving it around past look-alike objects, turning it, tilting it, fast swings with motion blur) and prints the distance error and how many frames locked onto the wrong target.
