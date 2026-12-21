@@ -463,6 +463,40 @@ class ColorModel:
             return None
         return (sx0 + rx, sy0 + ry, int(rw), int(rh))
 
+    def find_near(self, frame, center, size_wh, radius):
+        """After a fast move: the blob of the object's color closest to `center`
+        whose size fits the object (allowing for motion blur). Returns a box or None."""
+        H, W = frame.shape[:2]
+        cx, cy = int(center[0]), int(center[1])
+        r = int(radius)
+        x0, y0 = max(cx - r, 0), max(cy - r, 0)
+        x1, y1 = min(cx + r, W), min(cy + r, H)
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            return None
+        m = self.mask(frame[y0:y1, x0:x1])
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k, iterations=2)
+        n, _, stats, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
+        w0, h0 = size_wh
+        best, best_d, count = None, None, 0
+        for i in range(1, n):
+            bx, by, bw, bh, area = stats[i]
+            # the label/logo can split the object; blur can stretch it in one direction
+            if not (0.4 * w0 < bw < 2.5 * w0 and 0.4 * h0 < bh < 2.5 * h0):
+                continue
+            if not (0.5 < (bw / w0) / (bh / h0) < 2.0) and not (bw > w0 or bh > h0):
+                continue
+            count += 1
+            dist = np.hypot(cents[i][0] + x0 - cx, cents[i][1] + y0 - cy)
+            if best_d is None or dist < best_d:
+                best, best_d = (int(bx + x0), int(by + y0), int(bw), int(bh)), dist
+        self.last_count = count  # how many plausible blobs were around
+        if best is None:
+            return None
+        # Re-centre a box of the remembered size on the blob (blur makes the blob longer)
+        bcx, bcy = best[0] + best[2] / 2, best[1] + best[3] / 2
+        return (int(bcx - w0 / 2), int(bcy - h0 / 2), int(w0), int(h0))
+
     @staticmethod
     def _median_span(obj, axis):
         """Median of (last - first + 1) of the mask along each row (axis=1) / column (axis=0)."""
@@ -483,9 +517,9 @@ class ColorModel:
 class Reacquirer:
     """Keeps the object's appearance and finds it again when it is lost.
 
-    - Two templates: the one from your selection (always trusted) and a recent one
-      that is only updated while the measurement is stable, so a drifted tracker
-      can't teach it the wrong object.
+    - Templates: the one from your selection (always kept) plus up to 5 learned
+      views as the object turns or tilts. New views are only learned while the
+      measurement is stable, so a drifted tracker can't teach it the wrong object.
     - verify(): is the tracker box still showing *our* object? (catches the tracker
       sliding onto another target that has a similar color)
     - search(): multi-scale template matching; every candidate must also pass the
@@ -497,7 +531,7 @@ class Reacquirer:
     def __init__(self, frame, roi, thresh=0.7):
         self.thresh = thresh
         self.orig = self._patch(frame, roi)
-        self.recent = self.orig
+        self.views = [self.orig]  # learned looks of the object (it turns / tilts)
 
     @staticmethod
     def _patch(frame, roi):
@@ -509,16 +543,28 @@ class Reacquirer:
 
     def update(self, frame, roi):
         p = self._patch(frame, roi)
-        if p is not None and p.shape[0] >= 8 and p.shape[1] >= 8:
-            self.recent = p
+        if p is None or p.shape[0] < 8 or p.shape[1] < 8:
+            return
+        # Remember it as a new view only if it looks different from what we know;
+        # keep the selection + the 5 most recent views.
+        # Too different (< 0.4) means it is probably NOT our object any more (the tracker
+        # slid onto a look-alike): never learn that. Turning objects change gradually.
+        sim = self.similarity_patch(p)
+        if 0.4 <= sim < 0.6:
+            self.views.append(p)
+            if len(self.views) > 6:
+                del self.views[1]
 
     def similarity(self, frame, box):
         """0..1: how much the box content looks like the object (best of both templates)."""
         p = self._patch(frame, box)
         if p is None or p.shape[0] < 8 or p.shape[1] < 8:
             return 0.0
+        return self.similarity_patch(p)
+
+    def similarity_patch(self, p):
         best = 0.0
-        for t in (self.orig, self.recent):
+        for t in self.views:
             if t is None:
                 continue
             q = cv2.resize(p, (t.shape[1], t.shape[0]), interpolation=cv2.INTER_AREA)
@@ -532,7 +578,7 @@ class Reacquirer:
         f = 0.5  # search at half resolution -> faster
         gs = cv2.resize(g, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
         cands = []
-        for tpl in {id(self.orig): self.orig, id(self.recent): self.recent}.values():
+        for tpl in self.views:
             if tpl is None:
                 continue
             for sc in self.SCALES:
@@ -571,6 +617,26 @@ def draw_panel(img, lines):
         cv2.putText(img, t, (pad, pad + lh * i + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.6, c, 2)
 
 
+class ScaledTracker:
+    """Thin wrapper so the tracker can be swapped/re-created in one place.
+
+    (Tracking on a downscaled frame was tried for speed, but it made CSRT drift
+    onto a hand holding the object, so tracking stays at full resolution.)
+    """
+
+    def __init__(self, frame, box):
+        self.t = make_tracker(quiet=True)
+        self.t.init(frame, tuple(int(round(v)) for v in box))
+
+    def update(self, frame):
+        ok, b = self.t.update(frame)
+        return ok, tuple(int(round(v)) for v in b)
+
+
+def box_center(b):
+    return np.array([b[0] + b[2] / 2.0, b[1] + b[3] / 2.0])
+
+
 def cmd_select(args):
     cap = open_camera(args.camera)
     calib = load_calib()
@@ -586,19 +652,13 @@ def cmd_select(args):
     if args.log:
         log = open(args.log, "a", buffering=1)  # line-buffered: data survives a crash
         if log.tell() == 0:
-            log.write("time,px,distance_cm,raw_cm,source,box_x,box_y\n")
+            log.write("time,px,distance_cm,raw_cm,source,box_x,box_y,box_w,box_h\n")
         print(f"[ok] Writing measurements to {args.log}")
 
     smooth = Smoother()
     win = "distance"
     tracker = color = reacq = None
-    lost = frames_since_reinit = 0
-    last_px = None      # last accepted measurement (pixels), for the jump check
-    stable = 0          # how many frames in a row the color measurement agreed
     show_mask = False
-    found_prev = False
-    bad_looks = 0
-    box = None
     last_fps_t, fps, fps_n = time.time(), 0.0, 0
     try:
         while True:
@@ -612,9 +672,9 @@ def cmd_select(args):
                     if snapped:
                         print(f"[ok] Box snapped to the object's edge: {roi} -> {roi2}")
                         roi = roi2
-                tracker = make_tracker()
+                make_tracker()  # prints which tracker is used / exits if none
                 try:
-                    tracker.init(frame, roi)
+                    tracker = ScaledTracker(frame, roi)
                 except cv2.error as e:
                     sys.exit(f"[error] Could not start the tracker: {e}")
                 color = ColorModel(frame, roi)
@@ -622,112 +682,165 @@ def cmd_select(args):
                 print("[ok] Color refinement: " + ("ON" if color.usable else
                       "OFF (object does not stand out from the background by color, using only the tracker box)"))
                 smooth.reset()
+                # --- tracking state
+                box = tuple(roi)            # last good box
+                vel = np.zeros(2)           # pixels / frame, for predicting fast moves
                 lost = frames_since_reinit = stable = bad_looks = 0
-                last_px = roi[dim_i]
-                last_seen_size = roi[2]
-                box, found_prev = roi, True
+                last_color_px = roi[dim_i]  # last accepted color measurement
+                ref_size = tuple(roi[2:])   # object size (w, h) from the last good color fit
+                was_moving, settle = False, 5
+                pending = deque(maxlen=4)   # recent rejected color sizes (to accept a real new size)
                 print("[ok] Tracking started. r = reselect, m = show color mask, q = quit")
                 continue
 
             frame = read_frame(cap)
             focal, focal_ok = focal_from_calib(frame.shape[1], calib, frame_h=frame.shape[0])
             view = frame.copy()
-            prev_box = box if found_prev else None
-            if lost:
-                # Once lost, don't trust the tracker again (it is often sitting on another
-                # target by now). Only a verified re-detection below brings it back.
-                found = False
-            else:
-                found, box = tracker.update(frame)
             frames_since_reinit += 1
+            size = max(box[2], box[3])
+            pred = box_center(box) + vel  # where the object should be now
 
-            # The tracker sometimes "jumps" onto another target when the object moves
-            # fast. A real object can't move more than ~its own width in one frame.
-            if found and prev_box is not None:
-                pcx, pcy = prev_box[0] + prev_box[2] / 2, prev_box[1] + prev_box[3] / 2
-                ncx, ncy = box[0] + box[2] / 2, box[1] + box[3] / 2
-                if np.hypot(ncx - pcx, ncy - pcy) > 1.0 * max(prev_box[2], prev_box[3]):
-                    found = False
-
-            # Does the box still look like OUR object? Checked every 5 frames;
-            # 3 bad checks in a row -> the tracker slid onto something else.
-            if found and frames_since_reinit % 5 == 0:
-                if reacq.similarity(frame, box) < 0.35:
-                    bad_looks += 1
-                    if bad_looks >= 3:
+            found = False
+            nbox = None
+            if not lost:
+                found, nbox = tracker.update(frame)
+                if found:
+                    # A tracker that suddenly lands far from where the object was heading
+                    # has jumped onto something else.
+                    if np.linalg.norm(box_center(nbox) - pred) > 1.5 * size + 0.5 * np.linalg.norm(vel):
                         found = False
-                else:
-                    bad_looks = 0
+                if found and color.usable and color.coverage(frame, nbox) < 0.3 * color.base_cov:
+                    found = False  # the object's color is gone from the box -> drifted
+                # Does the box still look like OUR object? Every 5 frames; 3 bad checks -> lost
+                if found and frames_since_reinit % 5 == 0:
+                    if reacq.similarity(frame, nbox) < 0.35:
+                        bad_looks += 1
+                        found = bad_looks < 3
+                    else:
+                        bad_looks = 0
 
-            # Even if the tracker says "found", it drifted if the object's color is gone from the box
-            if found and color.usable:
-                cov = color.coverage(frame, box)
-                if cov < 0.3 * color.base_cov:
-                    found = False
+            if not found:
+                lost += 1
+                if lost == 1:
+                    print("[warn] Object lost, searching... (r = reselect manually)")
+                hit = None
+                # 1) fast: look for the object's color near where it was heading (every frame)
+                if color.usable and lost <= 30:
+                    radius = 3 * size + 2 * np.linalg.norm(vel) * lost
+                    hit = color.find_near(frame, pred if lost <= 3 else box_center(box),
+                                          ref_size, radius)
+                    # The only blob of our color and size near where the object was heading
+                    # is accepted even if it looks different (it may have turned); if there
+                    # are several, it must also look like our object.
+                    if hit is not None and reacq.similarity(frame, hit) < 0.3:
+                        near = np.linalg.norm(box_center(hit) - pred) < 1.5 * size
+                        if not (color.last_count == 1 and lost <= 5 and near):
+                            hit = None
+                # 2) slower: whole-frame template search with color + size checks
+                if hit is None and lost % 3 == 0:
+                    _, hit = reacq.search(frame, color, last_size=box[2])
+                if hit is not None:
+                    try:
+                        tracker = ScaledTracker(frame, hit)
+                    except cv2.error:
+                        hit = None
+                if hit is not None:
+                    nc = box_center(hit)
+                    vel = (nc - box_center(box)) / max(lost, 1) if lost <= 3 else np.zeros(2)
+                    box, found = tuple(int(v) for v in hit), True
+                    frames_since_reinit = stable = bad_looks = 0
+                    pending.clear()
+                    if lost > 3:
+                        smooth.reset()
+                    print(f"[ok] Object found again after {lost} frame(s)")
+                    lost = 0
+            else:
+                v_new = box_center(nbox) - box_center(box)
+                vel = 0.6 * v_new + 0.4 * vel
+                box = tuple(int(v) for v in nbox)
 
             src = "-"
             raw = d = px = None
+            meas_box = box
             if found:
-                lost = 0
-                last_seen_size = box[2]
-                meas_box, src = tuple(int(v) for v in box), "tracker"
+                speed = float(np.linalg.norm(vel))
+                meas_box, src = box, "tracker"
                 ref = color.refine(frame, box)
                 if ref is not None:
-                    # Objects don't change size by >12% between two frames: a bigger jump
-                    # means the color mask grabbed something else (hand, desk, a twin).
-                    if last_px and abs(ref[dim_i] - last_px) / last_px > 0.12:
-                        ref = None
-                    elif abs(ref[dim_i] - box[dim_i]) / max(box[dim_i], 1) > 0.3:
-                        ref = None  # disagrees too much with the tracker
+                    rp = ref[dim_i]
+                    if last_color_px is None:
+                        # Right after a fast move the old size is stale (and the tracker box
+                        # is smeared by blur): take the color fit if it is roughly plausible.
+                        if abs(rp - box[dim_i]) / max(box[dim_i], 1) > 0.5:
+                            ref = None
+                    elif abs(rp - last_color_px) / last_color_px <= 0.12:
+                        pending.clear()
+                    else:
+                        # A big jump is normally the mask grabbing something else (hand,
+                        # desk, a twin). But if several frames in a row agree on the new
+                        # size, it is real (the tracker box had drifted): accept it.
+                        pending.append(rp)
+                        if len(pending) == pending.maxlen and \
+                                (max(pending) - min(pending)) / np.median(pending) < 0.08:
+                            pending.clear()
+                        else:
+                            ref = None
                 if ref is not None:
                     meas_box, src = ref, "color"
+                    last_color_px = ref[dim_i]
+                    ref_size = tuple(ref[2:])
                     stable += 1
                     # Fix the tracker's scale (CSRT adapts scale slowly), but only after the
-                    # color measurement has been consistent for a while, so a wrong color
-                    # match can't drag the tracker onto another object.
-                    tw = box[dim_i]
-                    if stable >= 5 and frames_since_reinit > 10 and abs(ref[dim_i] - tw) / max(tw, 1) > 0.15:
+                    # color measurement has been consistent for a while.
+                    if stable >= 5 and frames_since_reinit > 10 and \
+                            abs(ref[dim_i] - box[dim_i]) / max(box[dim_i], 1) > 0.15:
                         try:
-                            t2 = make_tracker(quiet=True)
-                            t2.init(frame, tuple(int(v) for v in ref))
-                            tracker, frames_since_reinit = t2, 0
+                            tracker = ScaledTracker(frame, ref)
+                            box, frames_since_reinit = tuple(ref), 0
                         except cv2.error:
                             pass  # if the fix fails, keep the old tracker
-                    if stable >= 5 and stable % 5 == 0:
+                    if stable >= 5 and stable % 5 == 0 and speed < 0.05 * size:
                         color.adapt(frame, ref)  # follow slow lighting changes
                 else:
                     stable = 0
-                last_px = meas_box[dim_i]
                 # Refresh the recent template only while we are confident it is our object
-                if frames_since_reinit % 30 == 0 and (stable >= 10 or
-                                                      (not color.usable and bad_looks == 0)):
+                # Learn how the object looks as it turns/tilts, only while confident:
+                # slow, no bad looks, and (if we have one) the color model agrees.
+                if frames_since_reinit % 10 == 0 and speed < 0.1 * size and bad_looks == 0 and \
+                        (not color.usable or stable >= 10 or
+                         color.coverage(frame, meas_box) >= 0.6 * color.base_cov):
                     reacq.update(frame, meas_box)
-                x, y, w, h = meas_box
+
                 px = meas_box[dim_i]
-                raw = distance_from_width(args.width, focal, px)
-                d = smooth(raw)
+                # Motion blur smears the object along the direction it moves and makes it
+                # look wider (= closer). While it moves fast, hold the last distance instead
+                # of showing a wrong one; measuring resumes as soon as it slows down.
+                if speed > 0.1 * px:  # motion blur would add more than ~5% error
+                    src += " (moving)"
+                    d = smooth.ema
+                    raw = None
+                    was_moving = True
+                    last_color_px = None
+                else:
+                    if was_moving:
+                        smooth.reset()  # old readings are from before the move
+                        was_moving, settle = False, 0
+                    settle += 1
+                    if settle < 5 and not src.startswith("color"):
+                        # Just stopped: the tracker box is still smeared by blur. Wait for a
+                        # clean color fit (or a few still frames) before trusting it.
+                        src += " (settling)"
+                        d, raw = smooth.ema, None
+                    else:
+                        raw = distance_from_width(args.width, focal, px)
+                        d = smooth(raw)
+                x, y, w, h = meas_box
                 cv2.rectangle(view, (x, y), (x + w, y + h), (0, 255, 0), 2)
                 if d is not None:
                     draw_label(view, f"{d:.1f} cm", (x, max(y - 8, 25)))
             else:
-                lost += 1
-                if lost == 1:
-                    print("[warn] Object lost, searching automatically... (r = reselect manually)")
-                if lost % 3 == 0:
-                    score, hit = reacq.search(frame, color, last_size=last_seen_size)
-                    if hit is not None:
-                        tracker = make_tracker(quiet=True)
-                        tracker.init(frame, tuple(int(v) for v in hit))
-                        frames_since_reinit = stable = bad_looks = 0
-                        last_px = None
-                        box, found = hit, True
-                        smooth.reset()
-                        lost = 0
-                        print(f"[ok] Object found again (similarity {score:.2f})")
                 draw_label(view, "Object lost - searching... (r = reselect)",
                            (10, view.shape[0] - 45), (0, 0, 255))
-
-            found_prev = found
 
             # FPS
             fps_n += 1
@@ -745,8 +858,11 @@ def cmd_select(args):
             draw_panel(view, lines)
             cv2.imshow(win, view)
 
-            if log is not None and d is not None:
-                log.write(f"{time.time():.3f},{px},{d:.2f},{raw:.2f},{src},{meas_box[0]},{meas_box[1]}\n")
+            if log is not None and found:
+                raw_s = f"{raw:.2f}" if raw is not None else ""  # empty while moving fast
+                d_s = f"{d:.2f}" if d is not None else ""
+                log.write(f"{time.time():.3f},{px},{d_s},{raw_s},{src},"
+                          f"{meas_box[0]},{meas_box[1]},{meas_box[2]},{meas_box[3]}\n")
 
             k = cv2.waitKey(1) & 0xFF
             if k in (ord("q"), 27):

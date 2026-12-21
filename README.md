@@ -100,10 +100,12 @@ Distance is estimated from average real sizes in `KNOWN_SIZES_CM` (person, bottl
 - Objects with a color that stands out from the background work best in `select` mode (the color refinement turns on automatically).
 - For real precision, use `aruco` mode.
 - Two objects of the *same* color touching each other will still merge for a few frames; keep them apart while measuring.
+- While the object moves fast, motion blur makes it look wider (closer). The display then shows `(moving)` and holds the last distance; measuring resumes once it is still again. Hold it still to read a distance.
+- Turning or tilting the object is fine: the program learns its new look as it turns. If you move it extremely fast (more than about one object width per frame), it may lose it for a moment and pick it up again by its color.
 
 ## Testing without a camera
 
-`python tests/sim_hard_scenes.py` runs `select` mode on simulated scenes (similar-colored background, a hand holding the object, a same-colored object passing by, lighting drift, fast movement past look-alike objects) and prints the distance error and how many frames locked onto the wrong target.
+`python tests/sim_hard_scenes.py` runs `select` mode on simulated scenes (similar-colored background, a hand holding the object, a same-colored object passing by, lighting drift, moving it around past look-alike objects, turning it, tilting it, fast swings with motion blur) and prints the distance error and how many frames locked onto the wrong target.
 
 ## Troubleshooting
 
