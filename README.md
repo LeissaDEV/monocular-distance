@@ -94,6 +94,18 @@ Distance is estimated from average real sizes in `KNOWN_SIZES_CM` (person, bottl
 - `q` / `ESC` quit, `r` reselect the object, `m` show the color mask: white is what the program thinks is your object (in `select` mode). If the mask also lights up the background or your hand, the box will drift: pick an object with a more distinct color or use `--no-snap`.
 - Units: whatever unit you give (cm) is the unit you get back.
 
+## Measured accuracy
+
+Real-camera test of `select` mode (VitTrack): an AirPods case on a MacBook webcam, calibrated once at 50 cm, then placed on a surface at measured distances from the lens. Each distance was measured 3 times, and the case was lifted and put back between readings.
+
+| True distance | Readings (cm) | Mean | Mean abs. error | Worst reading |
+|---|---|---|---|---|
+| 100 cm | 101.5, 98.9, 100.8 | 100.4 cm | 1.1 cm (1.1%) | 1.5 cm off (1.5%) |
+| 150 cm | 147, 154, 151 | 150.7 cm | 2.7 cm (1.8%) | 4 cm off (2.7%) |
+| 200 cm | 208, 193, 210 | 203.7 cm | 8.3 cm (4.2%) | 10 cm off (5.0%) |
+
+The error grows with distance because the object covers fewer pixels: at 200 cm a one-pixel change in the measured width moves the result by several centimetres. This is a single object and only 3 readings per distance, so treat these numbers as a rough guide, not a spec.
+
 ## Tips for accuracy
 
 - Calibrate at the same resolution you measure at. If the aspect ratio changes, the script warns you to recalibrate.
